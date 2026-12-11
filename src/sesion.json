@@ -1,0 +1,67 @@
+{
+  "cookies": [
+    {
+      "name": "sid",
+      "value": "heqiodepebb6en8irpd8vfpnsv",
+      "domain": "s34.mobilvendor.com",
+      "path": "/floresdistribuciones",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Strict"
+    },
+    {
+      "name": "MFA_DEVICE",
+      "value": "BekXeWjy_rMni1MvvFn8OLO0J3x7j1PEEi7qOLSk",
+      "domain": "s34.mobilvendor.com",
+      "path": "/floresdistribuciones",
+      "expires": 1796379526.386728,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "sidverify:heqiodepebb6en8irpd8vfpnsv",
+      "value": "fb6a5d01d61f2e7715cdc2a49c13ace94ad26b67",
+      "domain": "s34.mobilvendor.com",
+      "path": "/floresdistribuciones",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "REMEMBER_ME",
+      "value": "floresdistribuciones%3BVBARRIOS%3B8Z20P1s9tlh4F1ZeHQhNMwiBg_5JACtgQlYtm8wf",
+      "domain": "s34.mobilvendor.com",
+      "path": "/floresdistribuciones",
+      "expires": 1797632326.38679,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    }
+  ],
+  "origins": [
+    {
+      "origin": "https://s34.mobilvendor.com",
+      "localStorage": [
+        {
+          "name": "context",
+          "value": "floresdistribuciones"
+        },
+        {
+          "name": "floresdistribuciones.item8406",
+          "value": "2686564"
+        },
+        {
+          "name": "login",
+          "value": "VBARRIOS"
+        },
+        {
+          "name": "item8406",
+          "value": "2686564"
+        }
+      ]
+    }
+  ]
+}
