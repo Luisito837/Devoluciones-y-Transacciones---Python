@@ -1,6 +1,6 @@
 # Devoluciones y Transacciones — Mobilvendor (Fase 1)
 
-Aplicación de escritorio en Python (`Tkinter` + `Pandas` + `OpenPyXL`) para gestionar credenciales de 3 contextos de Mobilvendor, leer exportaciones Excel (`RefundModel.xlsx`), aplicar filtros estrictos de la semana actual (excluyendo el día de hoy) y exclusión de descuentos, cruzar devoluciones entre los 3 contextos y exportar la comparación a `.xlsx`.
+Aplicación de escritorio en Python (`Tkinter` + `Pandas` + `OpenPyXL`) para gestionar credenciales de 3 contextos de Mobilvendor, leer exportaciones Excel (`RefundModel.xlsx`), aplicar filtros configurables de rango de fechas (`Hasta ayer`, `Hasta la semana`, `Hasta el mes completo` —últimos 30 días—, o `Revisar todos`) y exclusión de descuentos, cruzar devoluciones entre los 3 contextos y exportar la comparación a `.xlsx`.
 
 ## Requisitos e instalación
 

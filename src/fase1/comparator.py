@@ -14,9 +14,10 @@ import pandas as pd
 from .config_manager import ContextConfig
 from .excel_reader import cell_to_clean_str, read_mobilvendor_excel
 from .filters import (
+    RANGO_SEMANA,
     apply_strict_filters,
     extract_creation_date,
-    get_current_week_range_excluding_today,
+    get_date_range,
     strip_accents_upper,
 )
 
@@ -46,8 +47,8 @@ class ContextProcessingStats:
 class ComparisonSummary:
     """Resumen numérico global de la comparación."""
 
-    fecha_inicio: date
-    fecha_fin: date
+    fecha_inicio: Optional[date]
+    fecha_fin: Optional[date]
     fecha_hoy: date
     total_leidos_archivo: int
     total_leidos_semana: int
@@ -59,6 +60,10 @@ class ComparisonSummary:
     discrepancias: int
     anulados_en_origen: int
     por_contexto: List[ContextProcessingStats] = field(default_factory=list)
+    contexto_origen_nombre: str = ""
+    contextos_destino_nombres: List[str] = field(default_factory=list)
+    sin_cruce_destinos: int = 0
+    date_range_mode: str = RANGO_SEMANA
 
 
 @dataclass
@@ -112,11 +117,34 @@ class ComparisonRow:
 
 
 @dataclass
+class UnmatchedTargetRow:
+    """Devolución válida de un contexto destino (Agrofer / Roco 2013) sin cruce en origen."""
+
+    contexto_nombre: str
+    contexto_id: int
+    codigo: str
+    fecha_creacion: str
+    rif_original: str
+    rif_norm: str
+    cliente_nombre: str
+    canal_venta: str
+    estatus: str
+    razon: str
+    total: float
+    comentario_limpio: str
+    comentario_original: str
+    referencia: str
+    numero_control: str
+    motivo: str
+
+
+@dataclass
 class ComparisonResult:
     """Resultado completo de procesar y comparar los 3 archivos."""
 
     rows: List[ComparisonRow]
     summary: ComparisonSummary
+    unmatched_targets: List[UnmatchedTargetRow] = field(default_factory=list)
 
 
 def normalize_rif(value: Any) -> str:
@@ -404,23 +432,42 @@ def _classify_record(
     )
 
 
+def resolve_origin_context(contexts: List[ContextConfig]) -> ContextConfig:
+    """Determina el contexto origen base ('flores' si existe; si no, el primer contexto)."""
+    if not contexts:
+        raise ValueError("Se requiere al menos un contexto configurado.")
+    for ctx in contexts:
+        if strip_accents_upper(ctx.nombre) == "FLORES":
+            return ctx
+    return contexts[0]
+
+
 def compare_three_excels(
     contexts: List[ContextConfig],
     file_paths: List[Path | str],
     reference_today: Optional[date] = None,
+    date_range_mode: str = RANGO_SEMANA,
 ) -> ComparisonResult:
-    """Lee, filtra y cruza los 3 archivos Excel correspondientes a los 3 contextos."""
+    """Lee, filtra y compara las devoluciones del contexto origen ('flores') contra los otros 2."""
     if len(contexts) != 3 or len(file_paths) != 3:
         raise ValueError("Se requieren exactamente 3 contextos y 3 archivos Excel.")
 
-    all_records: List[NormalizedRefund] = []
+    origin_ctx = resolve_origin_context(contexts)
+    target_names = [ctx.nombre for ctx in contexts if ctx.id != origin_ctx.id]
+
+    origin_records: List[NormalizedRefund] = []
+    target_records: List[NormalizedRefund] = []
     per_context_stats: List[ContextProcessingStats] = []
-    inicio_sem, fin_sem, hoy = get_current_week_range_excluding_today(reference_today)
+    inicio_sem, fin_sem, hoy = get_date_range(date_range_mode, reference_today)
 
     for ctx, path in zip(contexts, file_paths):
         path_obj = Path(path)
         df_raw, _ = read_mobilvendor_excel(path_obj)
-        filtered = apply_strict_filters(df_raw, reference_today=reference_today)
+        filtered = apply_strict_filters(
+            df_raw,
+            reference_today=reference_today,
+            date_range_mode=date_range_mode,
+        )
         inicio_sem = filtered.fecha_inicio
         fin_sem = filtered.fecha_fin
         hoy = filtered.fecha_hoy
@@ -438,16 +485,55 @@ def compare_three_excels(
             )
         )
 
+        bucket = origin_records if ctx.id == origin_ctx.id else target_records
         for _, row in filtered.df.iterrows():
-            all_records.append(_build_normalized_refund(row, ctx))
+            bucket.append(_build_normalized_refund(row, ctx))
 
-    # Indexar por (rif_norm, comentario_key) para cruce rápido O(1)
-    by_key: Dict[Tuple[str, str], List[NormalizedRefund]] = {}
-    for rec in all_records:
+    # Indexar solo los contextos destino por (rif_norm, comentario_key) para cruzar contra origen
+    targets_by_key: Dict[Tuple[str, str], List[NormalizedRefund]] = {}
+    for rec in target_records:
         if rec.rif_norm and rec.comentario_key:
-            by_key.setdefault((rec.rif_norm, rec.comentario_key), []).append(rec)
+            targets_by_key.setdefault((rec.rif_norm, rec.comentario_key), []).append(rec)
 
-    comparison_rows = [_classify_record(rec, by_key) for rec in all_records]
+    comparison_rows = [_classify_record(rec, targets_by_key) for rec in origin_records]
+
+    # Detectar devoluciones de los contextos destino (Agrofer / Roco 2013) sin cruce en origen
+    origin_keys = {
+        (rec.rif_norm, rec.comentario_key)
+        for rec in origin_records
+        if rec.rif_norm and rec.comentario_key
+    }
+    unmatched_targets: List[UnmatchedTargetRow] = []
+    for rec in target_records:
+        has_key = bool(rec.rif_norm and rec.comentario_key)
+        if has_key and (rec.rif_norm, rec.comentario_key) in origin_keys:
+            continue
+        motivo = (
+            f"Sin equivalente encontrado en {origin_ctx.nombre}."
+            if has_key
+            else f"Falta RIF o comentario/referencia para cruzar con {origin_ctx.nombre}."
+        )
+        unmatched_targets.append(
+            UnmatchedTargetRow(
+                contexto_nombre=rec.contexto_nombre,
+                contexto_id=rec.contexto_id,
+                codigo=rec.codigo,
+                fecha_creacion=rec.fecha_creacion_str,
+                rif_original=rec.rif_original,
+                rif_norm=rec.rif_norm,
+                cliente_nombre=rec.cliente_nombre,
+                canal_venta=rec.canal_display,
+                estatus=rec.estatus_raw,
+                razon=rec.razon_raw,
+                total=rec.total if rec.total is not None else 0.0,
+                comentario_limpio=rec.comentario_limpio,
+                comentario_original=rec.comentario_original,
+                referencia=rec.referencia_raw,
+                numero_control=rec.numero_control,
+                motivo=motivo,
+            )
+        )
+    unmatched_targets.sort(key=lambda r: (r.contexto_id, r.cliente_nombre, r.codigo))
 
     # Ordenar priorizando pendientes y discrepancias primero
     priority = {
@@ -468,12 +554,20 @@ def compare_three_excels(
         total_leidos_semana=sum(s.total_en_rango for s in per_context_stats),
         descuentos_descartados=sum(s.descuentos_descartados for s in per_context_stats),
         otras_razones_descartadas=sum(s.otras_razones_descartadas for s in per_context_stats),
-        devoluciones_validas=len(all_records),
+        devoluciones_validas=len(origin_records),
         pendientes_por_trasladar=sum(1 for r in comparison_rows if r.estado == ESTADO_PENDIENTE),
         ya_trasladadas=sum(1 for r in comparison_rows if r.estado == ESTADO_TRASLADADA),
         discrepancias=sum(1 for r in comparison_rows if r.estado == ESTADO_DISCREPANCIA),
         anulados_en_origen=sum(1 for r in comparison_rows if r.estado == ESTADO_ANULADO),
         por_contexto=per_context_stats,
+        contexto_origen_nombre=origin_ctx.nombre,
+        contextos_destino_nombres=target_names,
+        sin_cruce_destinos=len(unmatched_targets),
+        date_range_mode=date_range_mode,
     )
 
-    return ComparisonResult(rows=comparison_rows, summary=summary)
+    return ComparisonResult(
+        rows=comparison_rows,
+        summary=summary,
+        unmatched_targets=unmatched_targets,
+    )

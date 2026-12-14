@@ -17,10 +17,18 @@ from src.fase1.comparator import (
     extract_comment_display_and_key,
     normalize_rif,
     parse_amount,
+    resolve_origin_context,
 )
 from src.fase1.config_manager import ConfigManager, ContextConfig
 from src.fase1.excel_reader import ExcelFormatError, read_mobilvendor_excel
 from src.fase1.exporter import export_comparison_to_excel
+from src.fase1.filters import (
+    RANGO_AYER,
+    RANGO_MES,
+    RANGO_SEMANA,
+    RANGO_TODOS,
+    get_date_range,
+)
 
 
 MOBILVENDOR_HEADERS = [
@@ -175,15 +183,15 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
     semana_pasada_str = semana_pasada.strftime("%d/%m/%Y") + " 18:45:00"
 
     contexts = [
-        ContextConfig(1, "Contexto 1", "u1", "p1"),
-        ContextConfig(2, "Contexto 2", "u2", "p2"),
-        ContextConfig(3, "Contexto 3", "u3", "p3"),
+        ContextConfig(1, "flores", "u1", "p1"),
+        ContextConfig(2, "Roco 2013", "u2", "p2"),
+        ContextConfig(3, "Agrofer", "u3", "p3"),
     ]
 
     excel1 = _build_mobilvendor_excel(
-        tmp_path / "c1.xlsx",
+        tmp_path / "c1_flores.xlsx",
         [
-            # 1. YA TRASLADADA creada el LUNES y trasladada en c2 el MIÉRCOLES (cruce en la semana)
+            # 1. YA TRASLADADA creada el LUNES en flores y trasladada en Roco 2013 el MIÉRCOLES
             {
                 "Id": 101,
                 "Código": "DEV-101",
@@ -237,7 +245,7 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
                 "Total": 12.00,
                 "Razón": "DEVOLUCION",
             },
-            # 5. DEVOLUCION REAL con "error de facturacion" -> NO debe descartarse
+            # 5. DEVOLUCION REAL con "error de facturacion" -> coincide con Roco 2013 pero monto difiere
             {
                 "Id": 105,
                 "Código": "DEV-105",
@@ -276,11 +284,39 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
                 "Total": 300.00,
                 "Razón": "DEVOLUCION",
             },
+            # 8. YA TRASLADADA contra Agrofer
+            {
+                "Id": 108,
+                "Código": "DEV-108",
+                "Comentario": "@ cambio por caja rota",
+                "Fecha de creación": miercoles_str,
+                "Estatus": "Completo",
+                "Cliente": "J-55443322-0",
+                "Cliente (Nombre)": "DISTRIBUIDORA ESTE",
+                "Cliente (Identificación)": "J-55443322-0",
+                "Canal de venta": "APP",
+                "Total": 210.00,
+                "Razón": "DEVOLUCION",
+            },
+            # 9. ANULADO EN ORIGEN (en flores)
+            {
+                "Id": 109,
+                "Código": "DEV-109",
+                "Comentario": "@ producto vencido",
+                "Fecha de creación": lunes_str,
+                "Estatus": "Anulado",
+                "Cliente": "E-00445566",
+                "Cliente (Nombre)": "ABASTO CENTRAL",
+                "Cliente (Identificación)": "E-00445566",
+                "Canal de venta": "APP",
+                "Total": 60.00,
+                "Razón": "DEVOLUCION",
+            },
         ],
     )
 
     excel2 = _build_mobilvendor_excel(
-        tmp_path / "c2.xlsx",
+        tmp_path / "c2_roco.xlsx",
         [
             # Equivalente de DEV-101 registrado el MIÉRCOLES con diferencia de 0.03 -> YA TRASLADADA
             {
@@ -310,24 +346,52 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
                 "Total": 45.00,
                 "Razón": "DEVOLUCION",
             },
+            # Devolución exclusiva de Roco 2013 (no existe en flores) -> NO debe aparecer en la tabla
+            {
+                "Id": 203,
+                "Código": "DEV-203",
+                "Comentario": "@ solo en roco y agrofer",
+                "Fecha de creación": ayer_str,
+                "Estatus": "Completo",
+                "Cliente": "J-77778888-1",
+                "Cliente (Nombre)": "CLIENTE ROCO",
+                "Cliente (Identificación)": "J-77778888-1",
+                "Canal de venta": "APP",
+                "Total": 75.00,
+                "Razón": "DEVOLUCION",
+            },
         ],
     )
 
     excel3 = _build_mobilvendor_excel(
-        tmp_path / "c3.xlsx",
+        tmp_path / "c3_agrofer.xlsx",
         [
-            # ANULADO EN ORIGEN
+            # Equivalente de DEV-108 en Agrofer -> YA TRASLADADA
             {
                 "Id": 301,
                 "Código": "DEV-301",
-                "Comentario": "@ producto vencido",
-                "Fecha de creación": lunes_str,
-                "Estatus": "Anulado",
-                "Cliente": "E-00445566",
-                "Cliente (Nombre)": "ABASTO CENTRAL",
-                "Cliente (Identificación)": "E-00445566",
-                "Canal de venta": "APP",
-                "Total": 60.00,
+                "Comentario": "@ cambio por caja rota",
+                "Fecha de creación": ayer_str,
+                "Estatus": "Completo",
+                "Cliente": "J-55443322-0",
+                "Cliente (Nombre)": "DISTRIBUIDORA ESTE",
+                "Cliente (Identificación)": "J-55443322-0",
+                "Canal de venta": "WEB",
+                "Total": 210.00,
+                "Razón": "DEVOLUCION",
+            },
+            # Coincide con DEV-203 de Roco 2013, pero ninguno está en flores -> NO debe cruzarse ni mostrarse
+            {
+                "Id": 302,
+                "Código": "DEV-302",
+                "Comentario": "@ solo en roco y agrofer",
+                "Fecha de creación": ayer_str,
+                "Estatus": "Completo",
+                "Cliente": "J-77778888-1",
+                "Cliente (Nombre)": "CLIENTE ROCO",
+                "Cliente (Identificación)": "J-77778888-1",
+                "Canal de venta": "WEB",
+                "Total": 75.00,
                 "Razón": "DEVOLUCION",
             },
         ],
@@ -339,24 +403,52 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
     assert s.fecha_inicio == lunes_semana
     assert s.fecha_fin == ayer
     assert s.fecha_hoy == hoy
-    # Semana sin hoy: c1 tiene 5 filas (3 válidas + 2 descuentos), c2 tiene 2 válidas, c3 tiene 1 válida -> 8
-    assert s.total_leidos_semana == 8
+    assert s.contexto_origen_nombre == "flores"
+    assert s.contextos_destino_nombres == ["Roco 2013", "Agrofer"]
+    # Semana sin hoy: flores tiene 7 filas (5 válidas + 2 descuentos), Roco 3 válidas, Agrofer 2 válidas -> 12
+    assert s.total_leidos_semana == 12
     assert s.descuentos_descartados == 2
-    assert s.devoluciones_validas == 6
+    # Solo se comparan las devoluciones válidas de flores (5)
+    assert s.devoluciones_validas == 5
     assert s.pendientes_por_trasladar == 1  # DEV-102
-    assert s.ya_trasladadas == 2            # DEV-101 y DEV-201
-    assert s.discrepancias == 2             # DEV-105 y DEV-202
-    assert s.anulados_en_origen == 1        # DEV-301
+    assert s.ya_trasladadas == 2            # DEV-101 (vs Roco 2013) y DEV-108 (vs Agrofer)
+    assert s.discrepancias == 1             # DEV-105 (vs Roco 2013)
+    assert s.anulados_en_origen == 1        # DEV-109
+    assert s.sin_cruce_destinos == 2        # DEV-203 (Roco 2013) y DEV-302 (Agrofer)
+
+    unmatched_by_code = {r.codigo: r for r in result.unmatched_targets}
+    assert set(unmatched_by_code.keys()) == {"DEV-203", "DEV-302"}
+    assert unmatched_by_code["DEV-203"].contexto_nombre == "Roco 2013"
+    assert unmatched_by_code["DEV-302"].contexto_nombre == "Agrofer"
 
     by_code = {r.codigo: r for r in result.rows}
+    assert len(result.rows) == 5
+    assert all(r.contexto_origen == "flores" for r in result.rows)
     assert by_code["DEV-101"].estado == ESTADO_TRASLADADA
-    assert by_code["DEV-201"].estado == ESTADO_TRASLADADA
+    assert "Roco 2013 (DEV-201)" in by_code["DEV-101"].contextos_cruce
+    assert by_code["DEV-108"].estado == ESTADO_TRASLADADA
+    assert "Agrofer (DEV-301)" in by_code["DEV-108"].contextos_cruce
     assert by_code["DEV-102"].estado == ESTADO_PENDIENTE
     assert by_code["DEV-105"].estado == ESTADO_DISCREPANCIA
-    assert by_code["DEV-202"].estado == ESTADO_DISCREPANCIA
-    assert by_code["DEV-301"].estado == ESTADO_ANULADO
+    assert by_code["DEV-109"].estado == ESTADO_ANULADO
+    # Registros de otros días o exclusivos de Roco/Agrofer no aparecen en la tabla
     assert "DEV-106" not in by_code
     assert "DEV-107" not in by_code
+    assert "DEV-201" not in by_code
+    assert "DEV-203" not in by_code
+    assert "DEV-302" not in by_code
+
+    # Caso borde: incluso si 'flores' no está en la posición 1, sigue siendo el origen
+    reordered_contexts = [
+        ContextConfig(1, "Agrofer", "u3", "p3"),
+        ContextConfig(2, "Flores", "u1", "p1"),
+        ContextConfig(3, "Roco 2013", "u2", "p2"),
+    ]
+    assert resolve_origin_context(reordered_contexts).nombre == "Flores"
+    res_reordered = compare_three_excels(reordered_contexts, [excel3, excel1, excel2], reference_today=hoy)
+    assert res_reordered.summary.contexto_origen_nombre == "Flores"
+    assert len(res_reordered.rows) == 5
+    assert all(r.contexto_origen == "Flores" for r in res_reordered.rows)
 
     # Caso borde Lunes: semana actual sin hoy no tiene días previos aún
     lunes_sig = date(2026, 12, 14)
@@ -370,7 +462,112 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
     assert out_xlsx.is_file()
 
     wb = openpyxl.load_workbook(out_xlsx)
-    assert wb.sheetnames == ["Comparación", "Resumen"]
+    assert wb.sheetnames == ["Comparación", "Sin cruce en origen", "Resumen"]
     ws_comp = wb["Comparación"]
-    assert ws_comp.max_row == 7  # 1 header + 6 rows
+    assert ws_comp.max_row == 6  # 1 header + 5 rows (solo origen flores)
+    ws_unm = wb["Sin cruce en origen"]
+    assert ws_unm.max_row == 3   # 1 header + 2 rows (DEV-203 y DEV-302)
     wb.close()
+
+
+def test_date_range_modes_ayer_semana_mes_todos(tmp_path: Path) -> None:
+    # Lunes 14/12/2026:
+    # - 'semana' -> lunes 14 a domingo 13 (sin días cerrados)
+    # - 'ayer' -> domingo 13 únicamente
+    # - 'mes' -> últimos 30 días cerrando ayer (14/11/2026 al 13/12/2026)
+    # - 'todos' -> todos los registros del archivo (incluye hoy 14/12 y fechas viejas)
+    hoy = date(2026, 12, 14)
+    ayer = date(2026, 12, 13)
+    hace_10_dias = date(2026, 12, 4)
+    hace_30_dias = date(2026, 11, 14)   # Límite exacto de últimos 30 días
+    hace_31_dias = date(2026, 11, 13)   # Fuera de últimos 30 días
+
+    assert get_date_range(RANGO_AYER, hoy) == (ayer, ayer, hoy)
+    assert get_date_range(RANGO_SEMANA, hoy) == (hoy, ayer, hoy)
+    assert get_date_range(RANGO_MES, hoy) == (hace_30_dias, ayer, hoy)
+    assert get_date_range(RANGO_TODOS, hoy) == (None, None, hoy)
+
+    with pytest.raises(ValueError):
+        get_date_range("invalido", hoy)
+
+    contexts = [
+        ContextConfig(1, "flores", "u1", "p1"),
+        ContextConfig(2, "Roco 2013", "u2", "p2"),
+        ContextConfig(3, "Agrofer", "u3", "p3"),
+    ]
+
+    def _row(codigo: str, fecha: date, rif: str, comentario: str, total: float = 100.0) -> dict:
+        return {
+            "Id": codigo,
+            "Código": codigo,
+            "Comentario": comentario,
+            "Concepto": "DEVOLUCION EN VENTA",
+            "Fecha de creación": fecha.strftime("%d/%m/%Y") + " 10:00:00",
+            "Estatus": "Completo",
+            "Cliente": rif,
+            "Cliente (Nombre)": f"Cliente {codigo}",
+            "Cliente (Identificación)": rif,
+            "Canal de venta": "APP",
+            "Total": total,
+            "Razón": "DEVOLUCION",
+        }
+
+    excel1 = _build_mobilvendor_excel(
+        tmp_path / "f1.xlsx",
+        [
+            _row("DEV-HOY", hoy, "J-1001", "@ de hoy"),
+            _row("DEV-AYER", ayer, "J-1002", "@ de ayer"),
+            _row("DEV-10D", hace_10_dias, "J-1003", "@ hace 10 dias"),
+            _row("DEV-30D", hace_30_dias, "J-1004", "@ limite 30 dias"),
+            _row("DEV-31D", hace_31_dias, "J-1005", "@ hace 31 dias"),
+        ],
+    )
+    excel2 = _build_mobilvendor_excel(
+        tmp_path / "f2.xlsx",
+        [
+            _row("ROC-AYER", ayer, "J-1002", "@ de ayer"),
+        ],
+    )
+    excel3 = _build_mobilvendor_excel(
+        tmp_path / "f3.xlsx",
+        [
+            _row("AGR-HOY", hoy, "J-1001", "@ de hoy"),
+        ],
+    )
+
+    # 1. Hasta ayer -> solo DEV-AYER (y se cruza con ROC-AYER)
+    res_ayer = compare_three_excels(contexts, [excel1, excel2, excel3], reference_today=hoy, date_range_mode=RANGO_AYER)
+    assert res_ayer.summary.fecha_inicio == ayer
+    assert res_ayer.summary.fecha_fin == ayer
+    assert res_ayer.summary.date_range_mode == RANGO_AYER
+    assert [r.codigo for r in res_ayer.rows] == ["DEV-AYER"]
+    assert res_ayer.rows[0].estado == ESTADO_TRASLADADA
+
+    # 2. Hasta la semana (lunes sin días cerrados previos) -> 0
+    res_sem = compare_three_excels(contexts, [excel1, excel2, excel3], reference_today=hoy, date_range_mode=RANGO_SEMANA)
+    assert res_sem.summary.total_leidos_semana == 0
+    assert res_sem.rows == []
+
+    # 3. Hasta el mes completo (últimos 30 días sin hoy) -> DEV-AYER, DEV-10D, DEV-30D
+    res_mes = compare_three_excels(contexts, [excel1, excel2, excel3], reference_today=hoy, date_range_mode=RANGO_MES)
+    assert res_mes.summary.fecha_inicio == hace_30_dias
+    assert res_mes.summary.fecha_fin == ayer
+    assert {r.codigo for r in res_mes.rows} == {"DEV-AYER", "DEV-10D", "DEV-30D"}
+
+    # 4. Revisar todos -> los 5 registros de flores (incluyendo DEV-HOY y DEV-31D)
+    res_todos = compare_three_excels(contexts, [excel1, excel2, excel3], reference_today=hoy, date_range_mode=RANGO_TODOS)
+    assert res_todos.summary.fecha_inicio is None
+    assert res_todos.summary.fecha_fin is None
+    assert res_todos.summary.date_range_mode == RANGO_TODOS
+    assert {r.codigo for r in res_todos.rows} == {"DEV-HOY", "DEV-AYER", "DEV-10D", "DEV-30D", "DEV-31D"}
+    by_code_todos = {r.codigo: r for r in res_todos.rows}
+    assert by_code_todos["DEV-HOY"].estado == ESTADO_TRASLADADA
+
+    # Verificar exportación con modo 'todos' (sin fecha_inicio/fecha_fin)
+    out_todos = tmp_path / "salida_todos.xlsx"
+    export_comparison_to_excel(res_todos, out_todos)
+    assert out_todos.is_file()
+    wb_todos = openpyxl.load_workbook(out_todos)
+    assert wb_todos["Comparación"].max_row == 6
+    assert "Todos los registros del Excel" in str(wb_todos["Resumen"]["B4"].value)
+    wb_todos.close()

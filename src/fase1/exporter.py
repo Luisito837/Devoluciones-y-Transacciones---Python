@@ -17,7 +17,9 @@ from .comparator import (
     ESTADO_TRASLADADA,
     ComparisonResult,
     ComparisonRow,
+    UnmatchedTargetRow,
 )
+from .filters import format_date_range_description
 
 STATUS_FILLS: Dict[str, PatternFill] = {
     ESTADO_PENDIENTE: PatternFill("solid", fgColor="FFF3CD"),
@@ -43,14 +45,40 @@ THIN_BORDER = Border(
 )
 
 
+def _style_header_row(ws, headers: List[str]) -> None:
+    """Aplica estilo estándar de encabezado a la primera fila de una hoja."""
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = THIN_BORDER
+    ws.row_dimensions[1].height = 26
+
+
+def _auto_fit_columns(ws, headers: List[str], num_rows: int, min_widths: Dict[int, int]) -> None:
+    """Ajusta automáticamente el ancho de columnas dentro de límites legibles."""
+    for col_idx in range(1, len(headers) + 1):
+        col_letter = get_column_letter(col_idx)
+        max_len = len(headers[col_idx - 1])
+        for row_idx in range(2, num_rows + 2):
+            val = ws.cell(row=row_idx, column=col_idx).value
+            if val is not None:
+                max_len = max(max_len, min(len(str(val)), 55))
+        width = max(min_widths.get(col_idx, 14), min(max_len + 4, 52))
+        ws.column_dimensions[col_letter].width = width
+
+
 def export_comparison_to_excel(
     result: ComparisonResult,
     output_path: Path | str,
     rows_to_export: List[ComparisonRow] | None = None,
+    unmatched_to_export: List[UnmatchedTargetRow] | None = None,
 ) -> Path:
-    """Exporta los resultados de comparación y un resumen estadístico a un archivo .xlsx."""
+    """Exporta los resultados de comparación, sin cruce en origen y resumen a un .xlsx."""
     dest = Path(output_path)
     rows = rows_to_export if rows_to_export is not None else result.rows
+    unmatched = unmatched_to_export if unmatched_to_export is not None else result.unmatched_targets
 
     wb = openpyxl.Workbook()
 
@@ -80,13 +108,7 @@ def export_comparison_to_excel(
     ]
     ws.append(headers)
 
-    for col_idx in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        cell.border = THIN_BORDER
-    ws.row_dimensions[1].height = 26
+    _style_header_row(ws, headers)
 
     for row_idx, item in enumerate(rows, start=2):
         values = [
@@ -126,40 +148,99 @@ def export_comparison_to_excel(
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(rows) + 1)}"
 
-    # Ajuste automático de anchos con límites razonables
-    min_widths = {1: 24, 2: 18, 3: 24, 8: 26, 12: 14, 13: 32, 17: 40}
-    for col_idx in range(1, len(headers) + 1):
-        col_letter = get_column_letter(col_idx)
-        max_len = len(headers[col_idx - 1])
-        for row_idx in range(2, len(rows) + 2):
-            val = ws.cell(row=row_idx, column=col_idx).value
-            if val is not None:
-                max_len = max(max_len, min(len(str(val)), 55))
-        width = max(min_widths.get(col_idx, 14), min(max_len + 4, 52))
-        ws.column_dimensions[col_letter].width = width
+    _auto_fit_columns(
+        ws,
+        headers,
+        len(rows),
+        {1: 24, 2: 18, 3: 24, 8: 26, 12: 14, 13: 32, 17: 40},
+    )
 
-    # --- Hoja 2: Resumen ---
+    # --- Hoja 2: Sin cruce en origen (Agrofer / Roco 2013) ---
+    ws_unmatched = wb.create_sheet(title="Sin cruce en origen")
+    ws_unmatched.views.sheetView[0].showGridLines = True
+    unmatched_headers = [
+        "Contexto Destino",
+        "Código",
+        "Fecha Creación",
+        "RIF / ID Original",
+        "RIF Normalizado",
+        "Cliente",
+        "Canal de Venta",
+        "Estatus",
+        "Razón",
+        "Total",
+        "Comentario @ / Ref",
+        "Comentario Original",
+        "Referencia",
+        "Número de Control",
+        "Motivo",
+    ]
+    ws_unmatched.append(unmatched_headers)
+    _style_header_row(ws_unmatched, unmatched_headers)
+
+    unmatched_fill = PatternFill("solid", fgColor="E0F2FE")
+    for row_idx, item in enumerate(unmatched, start=2):
+        ws_unmatched.append(
+            [
+                item.contexto_nombre,
+                item.codigo,
+                item.fecha_creacion,
+                item.rif_original,
+                item.rif_norm,
+                item.cliente_nombre,
+                item.canal_venta,
+                item.estatus,
+                item.razon,
+                item.total,
+                item.comentario_limpio,
+                item.comentario_original,
+                item.referencia,
+                item.numero_control,
+                item.motivo,
+            ]
+        )
+        for col_idx in range(1, len(unmatched_headers) + 1):
+            cell = ws_unmatched.cell(row=row_idx, column=col_idx)
+            cell.border = THIN_BORDER
+            cell.fill = unmatched_fill
+            cell.alignment = Alignment(vertical="center", wrap_text=(col_idx in {11, 12, 15}))
+            if col_idx == 10:
+                cell.number_format = "#,##0.00"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+
+    ws_unmatched.freeze_panes = "A2"
+    ws_unmatched.auto_filter.ref = (
+        f"A1:{get_column_letter(len(unmatched_headers))}{max(1, len(unmatched) + 1)}"
+    )
+    _auto_fit_columns(
+        ws_unmatched,
+        unmatched_headers,
+        len(unmatched),
+        {1: 18, 6: 26, 10: 14, 11: 32, 15: 38},
+    )
+
+    # --- Hoja 3: Resumen ---
     ws_res = wb.create_sheet(title="Resumen")
     s = result.summary
-    rango_texto = (
-        f"{s.fecha_inicio.strftime('%d/%m/%Y')} al {s.fecha_fin.strftime('%d/%m/%Y')} "
-        f"(excluye hoy {s.fecha_hoy.strftime('%d/%m/%Y')})"
-        if s.fecha_fin >= s.fecha_inicio
-        else f"Sin días cerrados esta semana (hoy es lunes {s.fecha_hoy.strftime('%d/%m/%Y')})"
+    rango_texto = format_date_range_description(
+        s.date_range_mode, s.fecha_inicio, s.fecha_fin, s.fecha_hoy
     )
+    destinos_texto = ", ".join(s.contextos_destino_nombres) if s.contextos_destino_nombres else "—"
     resumen_rows = [
         ("Indicador", "Valor"),
         ("Fecha de ejecución", datetime.now().strftime("%d/%m/%Y %H:%M:%S")),
-        ("Semana filtrada (sin hoy)", rango_texto),
+        ("Dirección de comparación", f"{s.contexto_origen_nombre or 'Origen'} -> {destinos_texto}"),
+        ("Rango evaluado", rango_texto),
         ("Registros totales en los 3 archivos", s.total_leidos_archivo),
-        ("Total leídos semana (sin hoy)", s.total_leidos_semana),
-        ("Descuentos descartados (semana)", s.descuentos_descartados),
-        ("Otras razones descartadas (semana)", s.otras_razones_descartadas),
-        ("Devoluciones válidas comparadas", s.devoluciones_validas),
+        ("Total leídos en rango", s.total_leidos_semana),
+        ("Descuentos descartados (en rango)", s.descuentos_descartados),
+        ("Otras razones descartadas (en rango)", s.otras_razones_descartadas),
+        ("Devoluciones válidas origen (comparadas)", s.devoluciones_validas),
         ("Pendientes por trasladar", s.pendientes_por_trasladar),
         ("Ya trasladadas", s.ya_trasladadas),
         ("Discrepancias", s.discrepancias),
         ("Anulados en origen", s.anulados_en_origen),
+        ("Sin cruce en origen (destinos)", s.sin_cruce_destinos),
     ]
     for r_idx, pair in enumerate(resumen_rows, start=1):
         ws_res.append(list(pair))
@@ -176,7 +257,7 @@ def export_comparison_to_excel(
         "Contexto",
         "Archivo",
         "Total Archivo",
-        "Leídos Semana (sin hoy)",
+        "Leídos en Rango",
         "Descuentos Descartados",
         "Otras Razones Desc.",
         "Devoluciones Válidas",
