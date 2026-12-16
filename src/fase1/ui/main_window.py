@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
@@ -14,6 +16,7 @@ from ..comparator import (
     ESTADO_TRASLADADA,
     ComparisonResult,
     ComparisonRow,
+    UnmatchedOriginRow,
     UnmatchedTargetRow,
     compare_three_excels,
     resolve_origin_context,
@@ -28,6 +31,7 @@ from ..filters import (
     format_date_range_description,
     get_date_range,
 )
+from ..pending_store import PendingOriginStore
 from .config_dialog import ConfigDialog
 
 
@@ -42,12 +46,20 @@ TAG_COLORS: Dict[str, tuple[str, str]] = {
 class MainWindow:
     """Aplicación principal de escritorio para comparar devoluciones de Mobilvendor."""
 
-    def __init__(self, root: tk.Tk, config_manager: Optional[ConfigManager] = None) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        config_manager: Optional[ConfigManager] = None,
+        pending_store: Optional[PendingOriginStore] = None,
+    ) -> None:
         self.root = root
         self.config_manager = config_manager or ConfigManager()
+        self.pending_store = pending_store or PendingOriginStore()
         self.contexts: List[ContextConfig] = []
         self.selected_files: List[Optional[Path]] = [None, None, None]
         self.last_result: Optional[ComparisonResult] = None
+        self.unmatched_origin_records: List[UnmatchedOriginRow] = self.pending_store.load()
+        self._mobilvendor_proc: Optional[subprocess.Popen[str]] = None
         self._filtered_rows: List[ComparisonRow] = []
         self._row_by_item_id: Dict[str, ComparisonRow] = {}
         self._sort_reverse: Dict[str, bool] = {}
@@ -98,9 +110,16 @@ class MainWindow:
         self._unmatched_contexto_var = tk.StringVar(value="Todos")
         self._unmatched_search_var = tk.StringVar(value="")
         self._unmatched_count_var = tk.StringVar(value="Sin datos procesados")
-        self._detail_var = tk.StringVar(
-            value="Selecciona los 3 archivos Excel y pulsa 'Procesar / Comparar'."
+        initial_detail = (
+            f"Hay {len(self.unmatched_origin_records)} registro(s) de flores sin coincidencia guardados previamente. "
+            "Selecciona los 3 archivos Excel y pulsa 'Procesar / Comparar', o pulsa 'Iniciar Devoluciones'."
+            if self.unmatched_origin_records
+            else "Selecciona los 3 archivos Excel y pulsa 'Procesar / Comparar'."
         )
+        self._detail_var = tk.StringVar(value=initial_detail)
+        self._copy_feedback_var = tk.StringVar(value="")
+        self._copy_feedback_after_id: Optional[str] = None
+        self._last_clicked_col_by_tree: Dict[ttk.Treeview, str] = {}
 
         self._build_ui()
         self._refresh_context_labels()
@@ -126,7 +145,7 @@ class MainWindow:
         self._update_rango_subtitle()
         self._refresh_context_labels()
         if self.last_result is not None:
-            self._detail_var.set(
+            self._set_detail_text(
                 "Rango de fechas cambiado. Pulsa '▶ Procesar / Comparar' para recalcular con el nuevo rango."
             )
 
@@ -284,6 +303,22 @@ class MainWindow:
         )
         self._export_btn.pack(side="left", padx=(10, 0))
 
+        self._start_returns_btn = tk.Button(
+            actions_row,
+            text="Iniciar Devoluciones",
+            command=self._start_returns_mobilvendor,
+            bg="#0D6EFD",
+            fg="#FFFFFF",
+            activebackground="#0B5ED7",
+            activeforeground="#FFFFFF",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            padx=16,
+            pady=7,
+            cursor="hand2",
+        )
+        self._start_returns_btn.pack(side="left", padx=(10, 0))
+
         # --- Sección 2: Resumen Numérico (KPIs) ---
         kpi_frame = tk.Frame(main_body, bg="#F4F6F9")
         kpi_frame.pack(fill="x", pady=(0, 10))
@@ -397,7 +432,7 @@ class MainWindow:
             "comentario_limpio",
             "detalle",
         )
-        self._tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+        self._tree = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="extended")
 
         headings = [
             ("estado", "Estado", 170),
@@ -432,6 +467,11 @@ class MainWindow:
         table_frame.columnconfigure(0, weight=1)
 
         self._tree.bind("<<TreeviewSelect>>", self._on_row_selected)
+        self._bind_tree_copy_support(
+            self._tree,
+            self._row_by_item_id,
+            {col_id: text for col_id, text, _ in headings},
+        )
 
         # === Pestaña 2: Devoluciones de Agrofer / Roco 2013 sin comparación en origen ===
         unmatched_filter_bar = tk.Frame(
@@ -503,7 +543,7 @@ class MainWindow:
             "motivo",
         )
         self._unmatched_tree = ttk.Treeview(
-            unmatched_table_frame, columns=unmatched_cols, show="headings", selectmode="browse"
+            unmatched_table_frame, columns=unmatched_cols, show="headings", selectmode="extended"
         )
         unmatched_headings = [
             ("contexto", "Contexto Destino", 140),
@@ -541,20 +581,65 @@ class MainWindow:
         unmatched_table_frame.columnconfigure(0, weight=1)
 
         self._unmatched_tree.bind("<<TreeviewSelect>>", self._on_unmatched_selected)
+        self._bind_tree_copy_support(
+            self._unmatched_tree,
+            self._unmatched_by_item_id,
+            {col_id: text for col_id, text, _ in unmatched_headings},
+        )
 
-        # --- Barra de detalle inferior ---
-        detail_bar = tk.Frame(main_body, bg="#E6ECF2", padx=12, pady=7, bd=1, relief="solid")
+        # --- Barra de detalle inferior (texto seleccionable para copiar con el mouse) ---
+        detail_bar = tk.Frame(main_body, bg="#E6ECF2", padx=10, pady=6, bd=1, relief="solid")
         detail_bar.pack(fill="x", pady=(8, 0))
-        tk.Label(
-            detail_bar,
-            textvariable=self._detail_var,
+
+        text_wrap = tk.Frame(detail_bar, bg="#E6ECF2")
+        text_wrap.pack(side="left", fill="both", expand=True)
+
+        self._detail_text = tk.Text(
+            text_wrap,
+            height=3,
+            wrap="word",
             bg="#E6ECF2",
             fg="#102A43",
             font=("Segoe UI", 9),
-            anchor="w",
-            justify="left",
-            wraplength=1240,
-        ).pack(fill="x")
+            relief="flat",
+            bd=0,
+            cursor="xterm",
+            selectbackground="#0D6EFD",
+            selectforeground="#FFFFFF",
+            padx=2,
+            pady=2,
+        )
+        detail_scroll = ttk.Scrollbar(text_wrap, orient="vertical", command=self._detail_text.yview)
+        self._detail_text.configure(yscrollcommand=detail_scroll.set)
+        self._detail_text.pack(side="left", fill="both", expand=True)
+        detail_scroll.pack(side="right", fill="y")
+
+        self._detail_text.bind("<Control-a>", self._select_all_detail)
+        self._detail_text.bind("<Control-A>", self._select_all_detail)
+        self._detail_text.bind("<Control-c>", self._copy_detail_selection)
+        self._detail_text.bind("<Control-C>", self._copy_detail_selection)
+        self._detail_text.bind("<Button-3>", self._show_detail_context_menu)
+
+        detail_actions = tk.Frame(detail_bar, bg="#E6ECF2")
+        detail_actions.pack(side="right", fill="y", padx=(10, 0))
+
+        ttk.Button(
+            detail_actions,
+            text="Copiar todo",
+            command=self._copy_all_detail,
+            width=12,
+        ).pack(anchor="e")
+
+        tk.Label(
+            detail_actions,
+            textvariable=self._copy_feedback_var,
+            bg="#E6ECF2",
+            fg="#0F5132",
+            font=("Segoe UI", 8, "bold"),
+            anchor="e",
+        ).pack(anchor="e", pady=(4, 0))
+
+        self._set_detail_text(self._detail_var.get())
 
     def _refresh_context_labels(self) -> None:
         self.contexts = self.config_manager.load()
@@ -639,6 +724,17 @@ class MainWindow:
             self.root.configure(cursor="")
 
         self.last_result = result
+        self.unmatched_origin_records = list(result.unmatched_origin)
+        saved_store_path: Optional[Path] = None
+        try:
+            saved_store_path = self.pending_store.save(result)
+        except OSError as exc:
+            messagebox.showwarning(
+                "Advertencia al guardar pendientes",
+                f"Los datos quedaron en memoria, pero no se pudo escribir el archivo local:\n{exc}",
+                parent=self.root,
+            )
+
         s = result.summary
         self._kpi_vars["semana"].set(str(s.total_leidos_semana))
         self._kpi_vars["descuentos"].set(str(s.descuentos_descartados))
@@ -672,11 +768,300 @@ class MainWindow:
             )
         else:
             destinos = " / ".join(s.contextos_destino_nombres) if s.contextos_destino_nombres else "destinos"
-            self._detail_var.set(
+            saved_suffix = (
+                f" Guardados {len(self.unmatched_origin_records)} registro(s) de "
+                f"{s.contexto_origen_nombre} sin coincidencia en {destinos}"
+                + (f" ({saved_store_path.name})." if saved_store_path else " (en memoria).")
+            )
+            self._set_detail_text(
                 f"Comparación {s.contexto_origen_nombre} → {destinos} ({rango_desc}): "
                 f"{s.total_leidos_semana} leídos en rango, {s.descuentos_descartados} descuentos descartados, "
                 f"{s.devoluciones_validas} devoluciones de {s.contexto_origen_nombre} comparadas."
+                + saved_suffix
             )
+
+    def _start_returns_mobilvendor(self) -> None:
+        if self._mobilvendor_proc is not None and self._mobilvendor_proc.poll() is None:
+            messagebox.showinfo(
+                "Mobilvendor abierto",
+                "La página de Mobilvendor ya se encuentra abierta en el navegador.",
+                parent=self.root,
+            )
+            return
+
+        login_script = Path(__file__).resolve().parents[2] / "login.py"
+        if not login_script.is_file():
+            messagebox.showerror(
+                "Script no encontrado",
+                f"No se encontró el script de Mobilvendor en:\n{login_script}",
+                parent=self.root,
+            )
+            return
+
+        project_root = Path(__file__).resolve().parents[3]
+        try:
+            self._mobilvendor_proc = subprocess.Popen(
+                [sys.executable, str(login_script)],
+                cwd=str(project_root),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except Exception as exc:
+            self._mobilvendor_proc = None
+            messagebox.showerror(
+                "Error al abrir Mobilvendor",
+                f"No se pudo iniciar el navegador para Mobilvendor:\n{exc}",
+                parent=self.root,
+            )
+            return
+
+        origin_name = resolve_origin_context(self.contexts).nombre if self.contexts else "flores"
+        if self.unmatched_origin_records:
+            self._set_detail_text(
+                f"Abriendo página de Mobilvendor con {len(self.unmatched_origin_records)} "
+                f"registro(s) de {origin_name} guardados para usar a continuación..."
+            )
+        else:
+            self._set_detail_text("Abriendo página de Mobilvendor...")
+        self.root.after(1000, self._poll_mobilvendor_process)
+
+    def _poll_mobilvendor_process(self) -> None:
+        if self._mobilvendor_proc is None:
+            return
+        ret = self._mobilvendor_proc.poll()
+        if ret is None:
+            if self.root.winfo_exists():
+                self.root.after(1000, self._poll_mobilvendor_process)
+            return
+
+        _, stderr_output = self._mobilvendor_proc.communicate()
+        self._mobilvendor_proc = None
+        if ret != 0:
+            err_msg = (stderr_output or "").strip() or f"Código de salida: {ret}"
+            messagebox.showerror(
+                "Error en Mobilvendor",
+                f"No se pudo completar la apertura de Mobilvendor:\n{err_msg}",
+                parent=self.root,
+            )
+        else:
+            self._set_detail_text("Navegador de Mobilvendor cerrado.")
+
+    def _set_detail_text(self, text: str) -> None:
+        self._detail_var.set(text)
+        if not hasattr(self, "_detail_text"):
+            return
+        self._detail_text.configure(state="normal")
+        self._detail_text.delete("1.0", "end")
+        self._detail_text.insert("1.0", text)
+        self._detail_text.configure(state="disabled")
+
+    def _copy_to_clipboard(self, text: str, feedback: str = "✔ Copiado") -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        self._copy_feedback_var.set(feedback)
+        if self._copy_feedback_after_id is not None:
+            try:
+                self.root.after_cancel(self._copy_feedback_after_id)
+            except Exception:
+                pass
+        self._copy_feedback_after_id = self.root.after(
+            2500, lambda: self._copy_feedback_var.set("")
+        )
+
+    def _select_all_detail(self, _event: tk.Event) -> str:
+        self._detail_text.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _copy_detail_selection(self, _event: tk.Event | None = None) -> str:
+        try:
+            selected = self._detail_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            selected = ""
+        if selected:
+            self._copy_to_clipboard(selected, "✔ Selección copiada")
+        return "break"
+
+    def _copy_all_detail(self) -> None:
+        content = self._detail_text.get("1.0", "end-1c").strip()
+        if content:
+            self._copy_to_clipboard(content, "✔ Detalle copiado")
+
+    def _show_detail_context_menu(self, event: tk.Event) -> None:
+        menu = tk.Menu(self.root, tearoff=0)
+        try:
+            has_sel = bool(self._detail_text.get("sel.first", "sel.last"))
+        except tk.TclError:
+            has_sel = False
+        menu.add_command(
+            label="Copiar selección",
+            state="normal" if has_sel else "disabled",
+            command=self._copy_detail_selection,
+        )
+        menu.add_command(
+            label="Seleccionar todo",
+            command=lambda: self._select_all_detail(event),
+        )
+        menu.add_command(label="Copiar todo", command=self._copy_all_detail)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _bind_tree_copy_support(
+        self,
+        tree: ttk.Treeview,
+        row_lookup: Dict[str, object],
+        col_titles: Dict[str, str],
+    ) -> None:
+        def _on_left_click(event: tk.Event) -> None:
+            tree.focus_set()
+            col_ref = tree.identify_column(event.x)
+            if col_ref:
+                self._last_clicked_col_by_tree[tree] = col_ref
+
+        def _get_cell_info(item_id: str, col_ref: str) -> tuple[str, str]:
+            cols = tree["columns"]
+            values = tree.item(item_id, "values")
+            if col_ref.startswith("#"):
+                try:
+                    idx = int(col_ref[1:]) - 1
+                    if 0 <= idx < len(cols) and idx < len(values):
+                        col_id = cols[idx]
+                        return col_titles.get(col_id, col_id), str(values[idx])
+                except ValueError:
+                    pass
+            return "", ""
+
+        def _copy_selected(_event: tk.Event | None = None) -> str:
+            filas = tree.selection()
+            if not filas:
+                return "break"
+
+            if len(filas) > 1:
+                encabezados = [col_titles.get(c, c) for c in tree["columns"]]
+                lineas = ["\t".join(encabezados)]
+                for item in filas:
+                    lineas.append("\t".join(str(v) for v in tree.item(item, "values")))
+                self._copy_to_clipboard("\n".join(lineas), f"✔ {len(filas)} filas copiadas")
+                return "break"
+
+            item_id = filas[0]
+            col_ref = self._last_clicked_col_by_tree.get(tree, "")
+            col_name, cell_val = _get_cell_info(item_id, col_ref)
+            if cell_val:
+                self._copy_to_clipboard(cell_val, f"✔ {col_name} copiado")
+            else:
+                values = [str(v) for v in tree.item(item_id, "values")]
+                self._copy_to_clipboard("\t".join(values), "✔ Fila copiada")
+            return "break"
+
+        def _on_double_click(event: tk.Event) -> str:
+            item_id = tree.identify_row(event.y)
+            col_ref = tree.identify_column(event.x)
+            if not item_id or not col_ref:
+                return ""
+            tree.selection_set(item_id)
+            tree.focus(item_id)
+            tree.focus_set()
+            self._last_clicked_col_by_tree[tree] = col_ref
+            col_name, cell_val = _get_cell_info(item_id, col_ref)
+            if cell_val:
+                self._copy_to_clipboard(cell_val, f"✔ {col_name} copiado")
+            return "break"
+
+        def _on_right_click(event: tk.Event) -> str:
+            item_id = tree.identify_row(event.y)
+            col_ref = tree.identify_column(event.x)
+            if not item_id:
+                return "break"
+            if item_id not in tree.selection():
+                tree.selection_set(item_id)
+            tree.focus(item_id)
+            tree.focus_set()
+            if col_ref:
+                self._last_clicked_col_by_tree[tree] = col_ref
+
+            col_name, cell_val = _get_cell_info(item_id, col_ref)
+            row_obj = row_lookup.get(item_id)
+            filas = tree.selection()
+
+            menu = tk.Menu(self.root, tearoff=0)
+            if cell_val:
+                preview = cell_val if len(cell_val) <= 36 else cell_val[:33] + "..."
+                menu.add_command(
+                    label=f"Copiar {col_name}: {preview}",
+                    command=lambda v=cell_val, c=col_name: self._copy_to_clipboard(
+                        v, f"✔ {c} copiado"
+                    ),
+                )
+            if row_obj is not None:
+                rif_norm = getattr(row_obj, "rif_norm", "")
+                if rif_norm:
+                    menu.add_command(
+                        label=f"Copiar RIF normalizado: {rif_norm}",
+                        command=lambda v=rif_norm: self._copy_to_clipboard(
+                            v, "✔ RIF norm. copiado"
+                        ),
+                    )
+                codigo = getattr(row_obj, "codigo", "")
+                if codigo:
+                    menu.add_command(
+                        label=f"Copiar Código: {codigo}",
+                        command=lambda v=codigo: self._copy_to_clipboard(
+                            v, "✔ Código copiado"
+                        ),
+                    )
+                com_orig = getattr(row_obj, "comentario_original", "")
+                if com_orig:
+                    com_prev = com_orig if len(com_orig) <= 36 else com_orig[:33] + "..."
+                    menu.add_command(
+                        label=f"Copiar comentario original: {com_prev}",
+                        command=lambda v=com_orig: self._copy_to_clipboard(
+                            v, "✔ Comentario copiado"
+                        ),
+                    )
+
+            values = [str(v) for v in tree.item(item_id, "values")]
+            if menu.index("end") is not None:
+                menu.add_separator()
+            menu.add_command(
+                label="Copiar fila completa",
+                command=lambda vals=values: self._copy_to_clipboard(
+                    "\t".join(vals), "✔ Fila copiada"
+                ),
+            )
+            if len(filas) > 1:
+                encabezados = [col_titles.get(c, c) for c in tree["columns"]]
+                lineas = ["\t".join(encabezados)]
+                for it in filas:
+                    lineas.append("\t".join(str(v) for v in tree.item(it, "values")))
+                texto_multi = "\n".join(lineas)
+                menu.add_command(
+                    label=f"Copiar {len(filas)} filas seleccionadas",
+                    command=lambda txt=texto_multi, n=len(filas): self._copy_to_clipboard(
+                        txt, f"✔ {n} filas copiadas"
+                    ),
+                )
+
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+            return "break"
+
+        def _seleccionar_todo(_event: tk.Event | None = None) -> str:
+            tree.selection_set(tree.get_children())
+            return "break"
+
+        tree.bind("<Button-1>", _on_left_click)
+        tree.bind("<Double-1>", _on_double_click)
+        tree.bind("<Button-3>", _on_right_click)
+        tree.bind("<Control-c>", _copy_selected)
+        tree.bind("<Control-C>", _copy_selected)
+        tree.bind("<Control-a>", _seleccionar_todo)
+        tree.bind("<Control-A>", _seleccionar_todo)
 
     def _apply_table_filters(self) -> None:
         if self.last_result is None:
@@ -779,10 +1164,15 @@ class MainWindow:
         row = self._row_by_item_id.get(selection[0])
         if not row:
             return
-        self._detail_var.set(
-            f"[{row.estado}] {row.contexto_origen} | Código: {row.codigo} | "
-            f"RIF: {row.rif_original} (norm: {row.rif_norm}) | Total: {row.total:,.2f} | "
-            f"Comentario original: {row.comentario_original or 'N/D'} | {row.detalle}"
+        self._set_detail_text(
+            f"[{row.estado}] {row.contexto_origen}  |  Código: {row.codigo}  |  "
+            f"Fecha: {row.fecha_creacion}  |  Total: {row.total:,.2f}\n"
+            f"RIF: {row.rif_original}  |  RIF norm: {row.rif_norm}  |  "
+            f"Cliente: {row.cliente_nombre}  |  Canal: {row.canal_venta}  |  Estatus: {row.estatus}\n"
+            f"Comentario @/Ref: {row.comentario_limpio or 'N/D'}  |  "
+            f"Comentario original: {row.comentario_original or 'N/D'}  |  "
+            f"Referencia: {row.referencia or 'N/D'}  |  N° Control: {row.numero_control or 'N/D'}  |  "
+            f"Detalle: {row.detalle}"
         )
 
     def _apply_unmatched_filters(self) -> None:
@@ -876,10 +1266,15 @@ class MainWindow:
         row = self._unmatched_by_item_id.get(selection[0])
         if not row:
             return
-        self._detail_var.set(
-            f"[SIN CRUCE] {row.contexto_nombre} | Código: {row.codigo} | "
-            f"RIF: {row.rif_original} (norm: {row.rif_norm}) | Total: {row.total:,.2f} | "
-            f"Comentario original: {row.comentario_original or 'N/D'} | {row.motivo}"
+        self._set_detail_text(
+            f"[SIN CRUCE] {row.contexto_nombre}  |  Código: {row.codigo}  |  "
+            f"Fecha: {row.fecha_creacion}  |  Total: {row.total:,.2f}\n"
+            f"RIF: {row.rif_original}  |  RIF norm: {row.rif_norm}  |  "
+            f"Cliente: {row.cliente_nombre}  |  Canal: {row.canal_venta}  |  Estatus: {row.estatus}\n"
+            f"Comentario @/Ref: {row.comentario_limpio or 'N/D'}  |  "
+            f"Comentario original: {row.comentario_original or 'N/D'}  |  "
+            f"Referencia: {row.referencia or 'N/D'}  |  N° Control: {row.numero_control or 'N/D'}  |  "
+            f"Motivo: {row.motivo}"
         )
 
     def _export_excel(self) -> None:
@@ -942,3 +1337,6 @@ class MainWindow:
             f"Archivo Excel generado correctamente:\n{saved_path}",
             parent=self.root,
         )
+```[cite: 2]
+
+*Verificación:* Guarda con `Ctrl + S`, ejecuta el programa, haz doble clic o clic derecho en cualquier celda de la tabla y pega con `Ctrl + V` para confirmar que copia el valor y muestra el aviso en la esquina inferior derecha[cite: 2].

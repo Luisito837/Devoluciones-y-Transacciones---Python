@@ -5,6 +5,21 @@ import shutil
 import subprocess
 
 
+CHROMIUM_EXECUTABLES_WIN = {
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "chromium.exe",
+}
+
+
+def _is_chromium_executable(path: str) -> bool:
+    """Verifica que el ejecutable corresponda a un navegador basado en Chromium."""
+    return os.path.basename(path).lower() in CHROMIUM_EXECUTABLES_WIN
+
+
 def get_default_browser_path() -> str | None:
     system = platform.system()
 
@@ -30,12 +45,12 @@ def get_default_browser_path() -> str | None:
                 match = re.search(r'"([^"]+)"', cmd)
                 raw_path = match.group(1) if match else cmd.split()[0]
                 expanded_path = os.path.expandvars(raw_path)
-                if os.path.exists(expanded_path):
+                if os.path.exists(expanded_path) and _is_chromium_executable(expanded_path):
                     return expanded_path
         except (FileNotFoundError, OSError, IndexError, ValueError):
             pass
 
-        # 2) Respaldo: StartMenuInternet (tiene el .exe real aunque UserChoice use DelegateExecute)
+        # 2) Respaldo: StartMenuInternet (solo navegadores compatibles con Chromium)
         for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
             try:
                 with winreg.OpenKey(root, r"SOFTWARE\Clients\StartMenuInternet") as key:
@@ -49,23 +64,26 @@ def get_default_browser_path() -> str | None:
                     if isinstance(cmd, str) and cmd.strip():
                         raw_path = cmd.strip().strip('"')
                         expanded_path = os.path.expandvars(raw_path)
-                        if os.path.exists(expanded_path):
+                        if os.path.exists(expanded_path) and _is_chromium_executable(expanded_path):
                             return expanded_path
             except (FileNotFoundError, OSError):
                 continue
 
-        # 3) Último respaldo: rutas habituales de instalación
+        # 3) Último respaldo: rutas habituales de instalación compatibles con Chromium
         common_paths = [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe",
         ]
-        for path in common_paths:
-            if os.path.exists(path):
-                return path
+        for raw_path in common_paths:
+            expanded_path = os.path.expandvars(raw_path)
+            if os.path.exists(expanded_path):
+                return expanded_path
         return None
 
     elif system == "Darwin":

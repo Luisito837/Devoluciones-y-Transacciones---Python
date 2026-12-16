@@ -29,6 +29,7 @@ from src.fase1.filters import (
     RANGO_TODOS,
     get_date_range,
 )
+from src.fase1.pending_store import PendingOriginStore
 
 
 MOBILVENDOR_HEADERS = [
@@ -420,6 +421,27 @@ def test_strict_filters_and_three_context_comparison(tmp_path: Path) -> None:
     assert set(unmatched_by_code.keys()) == {"DEV-203", "DEV-302"}
     assert unmatched_by_code["DEV-203"].contexto_nombre == "Roco 2013"
     assert unmatched_by_code["DEV-302"].contexto_nombre == "Agrofer"
+
+    # Registros de flores sin coincidencia en Roco 2013 ni Agrofer (excluye anulados)
+    assert [r.codigo for r in result.unmatched_origin] == ["DEV-102"]
+    origin_unm = result.unmatched_origin[0]
+    assert origin_unm.contexto_origen == "flores"
+    assert origin_unm.estado == ESTADO_PENDIENTE
+    assert origin_unm.cliente_codigo == "J-12345678-9"
+    assert origin_unm.datos_excel.get("Código") == "DEV-102"
+    assert origin_unm.datos_excel.get("Total") == 85.5
+
+    store = PendingOriginStore(tmp_path / "flores_sin_coincidencia.json")
+    saved_json = store.save(result)
+    assert saved_json.is_file()
+    payload = store.load_payload()
+    assert payload["contexto_origen"] == "flores"
+    assert payload["total_registros"] == 1
+    assert payload["total_pendientes"] == 1
+    loaded_origin = store.load()
+    assert len(loaded_origin) == 1
+    assert loaded_origin[0].codigo == "DEV-102"
+    assert loaded_origin[0].datos_excel.get("Cliente (Nombre)") == "INVERSIONES NORTE"
 
     by_code = {r.codigo: r for r in result.rows}
     assert len(result.rows) == 5

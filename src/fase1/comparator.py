@@ -90,6 +90,7 @@ class NormalizedRefund:
     comentario_limpio: str
     comentario_key: str
     numero_control: str
+    raw_data: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -139,12 +140,39 @@ class UnmatchedTargetRow:
 
 
 @dataclass
+class UnmatchedOriginRow:
+    """Devolución del contexto origen ('flores') sin coincidencia en los contextos destino."""
+
+    estado: str
+    contexto_origen: str
+    contexto_id: int
+    codigo: str
+    fecha_creacion: str
+    rif_original: str
+    rif_norm: str
+    cliente_codigo: str
+    cliente_nombre: str
+    canal_venta: str
+    estatus: str
+    razon: str
+    total: float
+    comentario_limpio: str
+    comentario_original: str
+    comentario_key: str
+    referencia: str
+    numero_control: str
+    detalle: str
+    datos_excel: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class ComparisonResult:
     """Resultado completo de procesar y comparar los 3 archivos."""
 
     rows: List[ComparisonRow]
     summary: ComparisonSummary
     unmatched_targets: List[UnmatchedTargetRow] = field(default_factory=list)
+    unmatched_origin: List[UnmatchedOriginRow] = field(default_factory=list)
 
 
 def normalize_rif(value: Any) -> str:
@@ -227,6 +255,34 @@ def _format_datetime_display(value: Any) -> str:
     return d.strftime("%d/%m/%Y") if d else ""
 
 
+def _serialize_excel_row(row: pd.Series) -> Dict[str, Any]:
+    """Convierte una fila del Excel en un diccionario serializable a JSON."""
+    serialized: Dict[str, Any] = {}
+    for col_name, value in row.items():
+        key = str(col_name)
+        if value is None:
+            serialized[key] = ""
+            continue
+        try:
+            if pd.isna(value):
+                serialized[key] = ""
+                continue
+        except (TypeError, ValueError):
+            pass
+
+        if isinstance(value, (datetime, pd.Timestamp)):
+            serialized[key] = value.strftime("%d/%m/%Y %H:%M:%S")
+        elif isinstance(value, date):
+            serialized[key] = value.strftime("%d/%m/%Y")
+        elif isinstance(value, bool):
+            serialized[key] = value
+        elif isinstance(value, (int, float)):
+            serialized[key] = int(value) if isinstance(value, float) and value.is_integer() else value
+        else:
+            serialized[key] = cell_to_clean_str(value)
+    return serialized
+
+
 def _build_normalized_refund(row: pd.Series, ctx: ContextConfig) -> NormalizedRefund:
     identificacion = cell_to_clean_str(row.get("Cliente (Identificación)", ""))
     cliente_cod = cell_to_clean_str(row.get("Cliente", ""))
@@ -276,21 +332,32 @@ def _build_normalized_refund(row: pd.Series, ctx: ContextConfig) -> NormalizedRe
         comentario_limpio=comentario_limpio,
         comentario_key=comentario_key,
         numero_control=cell_to_clean_str(row.get("Numero de Control", "")),
+        raw_data=_serialize_excel_row(row),
     )
+
+
+def _find_target_candidates(
+    rec: NormalizedRefund,
+    others_by_key: Dict[Tuple[str, str], List[NormalizedRefund]],
+) -> List[NormalizedRefund]:
+    """Busca registros candidatos en otros contextos con igual RIF normalizado y comentario/ref."""
+    if not (rec.rif_norm and rec.comentario_key):
+        return []
+    return [
+        cand
+        for cand in others_by_key.get((rec.rif_norm, rec.comentario_key), [])
+        if cand.contexto_id != rec.contexto_id
+    ]
 
 
 def _classify_record(
     rec: NormalizedRefund,
     others_by_key: Dict[Tuple[str, str], List[NormalizedRefund]],
+    candidates: Optional[List[NormalizedRefund]] = None,
 ) -> ComparisonRow:
     """Clasifica una devolución frente a los registros de los otros contextos."""
-    candidates: List[NormalizedRefund] = []
-    if rec.rif_norm and rec.comentario_key:
-        candidates = [
-            cand
-            for cand in others_by_key.get((rec.rif_norm, rec.comentario_key), [])
-            if cand.contexto_id != rec.contexto_id
-        ]
+    if candidates is None:
+        candidates = _find_target_candidates(rec, others_by_key)
 
     total_num = rec.total if rec.total is not None else 0.0
 
@@ -495,7 +562,38 @@ def compare_three_excels(
         if rec.rif_norm and rec.comentario_key:
             targets_by_key.setdefault((rec.rif_norm, rec.comentario_key), []).append(rec)
 
-    comparison_rows = [_classify_record(rec, targets_by_key) for rec in origin_records]
+    comparison_rows: List[ComparisonRow] = []
+    unmatched_origin: List[UnmatchedOriginRow] = []
+    for rec in origin_records:
+        candidates = _find_target_candidates(rec, targets_by_key)
+        comp_row = _classify_record(rec, targets_by_key, candidates=candidates)
+        comparison_rows.append(comp_row)
+
+        if not candidates and rec.estatus_norm != "ANULADO":
+            unmatched_origin.append(
+                UnmatchedOriginRow(
+                    estado=comp_row.estado,
+                    contexto_origen=rec.contexto_nombre,
+                    contexto_id=rec.contexto_id,
+                    codigo=rec.codigo,
+                    fecha_creacion=rec.fecha_creacion_str,
+                    rif_original=rec.rif_original,
+                    rif_norm=rec.rif_norm,
+                    cliente_codigo=rec.cliente_codigo,
+                    cliente_nombre=rec.cliente_nombre,
+                    canal_venta=rec.canal_display,
+                    estatus=rec.estatus_raw,
+                    razon=rec.razon_raw,
+                    total=comp_row.total,
+                    comentario_limpio=rec.comentario_limpio,
+                    comentario_original=rec.comentario_original,
+                    comentario_key=rec.comentario_key,
+                    referencia=rec.referencia_raw,
+                    numero_control=rec.numero_control,
+                    detalle=comp_row.detalle,
+                    datos_excel=dict(rec.raw_data),
+                )
+            )
 
     # Detectar devoluciones de los contextos destino (Agrofer / Roco 2013) sin cruce en origen
     origin_keys = {
@@ -545,6 +643,9 @@ def compare_three_excels(
     comparison_rows.sort(
         key=lambda r: (priority.get(r.estado, 9), r.contexto_id, r.cliente_nombre, r.codigo)
     )
+    unmatched_origin.sort(
+        key=lambda r: (priority.get(r.estado, 9), r.contexto_id, r.cliente_nombre, r.codigo)
+    )
 
     summary = ComparisonSummary(
         fecha_inicio=inicio_sem,
@@ -570,4 +671,5 @@ def compare_three_excels(
         rows=comparison_rows,
         summary=summary,
         unmatched_targets=unmatched_targets,
+        unmatched_origin=unmatched_origin,
     )
