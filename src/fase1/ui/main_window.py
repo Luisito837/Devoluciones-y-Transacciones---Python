@@ -43,6 +43,25 @@ TAG_COLORS: Dict[str, tuple[str, str]] = {
 }
 
 
+# Bodegas de destino (columnas del Excel de flores), en minúsculas y sin "_".
+# "Roco_Agrofer_Barinas" y "Roco Agrofer Barinas" quedan iguales después de limpiar.
+BODEGAS_AGROFER = ["roco agrofer barinas"]
+BODEGAS_ROCO = ["dist roco socopo", "distribuidora roco socopo"]
+
+
+def limpiar_bodega(texto) -> str:
+    """Pasa el texto a minúsculas y cambia '_' por espacio para poder compararlo."""
+    return " ".join(str(texto).replace("_", " ").lower().split())
+
+
+def bodega_coincide(datos_excel: dict, bodegas_validas: list) -> bool:
+    """True si 'Bodega de destino' o 'Bodega de destino (Nombre)' está en la lista."""
+    for columna in ("Bodega de destino", "Bodega de destino (Nombre)"):
+        if limpiar_bodega(datos_excel.get(columna, "")) in bodegas_validas:
+            return True
+    return False
+
+
 class MainWindow:
     """Aplicación principal de escritorio para comparar devoluciones de Mobilvendor."""
 
@@ -587,6 +606,11 @@ class MainWindow:
             {col_id: text for col_id, text, _ in unmatched_headings},
         )
 
+        # === Pestañas nuevas: pendientes por bodega de destino ===
+        self._bodega_tabs = {}
+        self._crear_pestana_bodega("agrofer", "Pendientes Agrofer")
+        self._crear_pestana_bodega("roco", "Pendientes Roco 2013")
+
         # --- Barra de detalle inferior (texto seleccionable para copiar con el mouse) ---
         detail_bar = tk.Frame(main_body, bg="#E6ECF2", padx=10, pady=6, bd=1, relief="solid")
         detail_bar.pack(fill="x", pady=(8, 0))
@@ -748,6 +772,7 @@ class MainWindow:
         self._refresh_context_labels()
         self._apply_table_filters()
         self._apply_unmatched_filters()
+        self._llenar_pestanas_bodega(result.unmatched_origin)
 
         rango_desc = format_date_range_description(
             s.date_range_mode, s.fecha_inicio, s.fecha_fin, s.fecha_hoy
@@ -916,7 +941,6 @@ class MainWindow:
         col_titles: Dict[str, str],
     ) -> None:
         def _on_left_click(event: tk.Event) -> None:
-            tree.focus_set()
             col_ref = tree.identify_column(event.x)
             if col_ref:
                 self._last_clicked_col_by_tree[tree] = col_ref
@@ -934,20 +958,11 @@ class MainWindow:
                     pass
             return "", ""
 
-        def _copy_selected(_event: tk.Event | None = None) -> str:
-            filas = tree.selection()
-            if not filas:
+        def _copy_selected_cell_or_row(_event: tk.Event | None = None) -> str:
+            selection = tree.selection()
+            if not selection:
                 return "break"
-
-            if len(filas) > 1:
-                encabezados = [col_titles.get(c, c) for c in tree["columns"]]
-                lineas = ["\t".join(encabezados)]
-                for item in filas:
-                    lineas.append("\t".join(str(v) for v in tree.item(item, "values")))
-                self._copy_to_clipboard("\n".join(lineas), f"✔ {len(filas)} filas copiadas")
-                return "break"
-
-            item_id = filas[0]
+            item_id = selection[0]
             col_ref = self._last_clicked_col_by_tree.get(tree, "")
             col_name, cell_val = _get_cell_info(item_id, col_ref)
             if cell_val:
@@ -957,39 +972,32 @@ class MainWindow:
                 self._copy_to_clipboard("\t".join(values), "✔ Fila copiada")
             return "break"
 
-        def _on_double_click(event: tk.Event) -> str:
+        def _on_double_click(event: tk.Event) -> None:
             item_id = tree.identify_row(event.y)
             col_ref = tree.identify_column(event.x)
             if not item_id or not col_ref:
-                return ""
-            tree.selection_set(item_id)
-            tree.focus(item_id)
-            tree.focus_set()
+                return
             self._last_clicked_col_by_tree[tree] = col_ref
             col_name, cell_val = _get_cell_info(item_id, col_ref)
             if cell_val:
                 self._copy_to_clipboard(cell_val, f"✔ {col_name} copiado")
-            return "break"
 
-        def _on_right_click(event: tk.Event) -> str:
+        def _on_right_click(event: tk.Event) -> None:
             item_id = tree.identify_row(event.y)
             col_ref = tree.identify_column(event.x)
             if not item_id:
-                return "break"
-            if item_id not in tree.selection():
-                tree.selection_set(item_id)
+                return
+            tree.selection_set(item_id)
             tree.focus(item_id)
-            tree.focus_set()
             if col_ref:
                 self._last_clicked_col_by_tree[tree] = col_ref
 
             col_name, cell_val = _get_cell_info(item_id, col_ref)
             row_obj = row_lookup.get(item_id)
-            filas = tree.selection()
 
             menu = tk.Menu(self.root, tearoff=0)
             if cell_val:
-                preview = cell_val if len(cell_val) <= 36 else cell_val[:33] + "..."
+                preview = cell_val if len(cell_val) <= 32 else cell_val[:29] + "..."
                 menu.add_command(
                     label=f"Copiar {col_name}: {preview}",
                     command=lambda v=cell_val, c=col_name: self._copy_to_clipboard(
@@ -1005,24 +1013,15 @@ class MainWindow:
                             v, "✔ RIF norm. copiado"
                         ),
                     )
-                codigo = getattr(row_obj, "codigo", "")
-                if codigo:
-                    menu.add_command(
-                        label=f"Copiar Código: {codigo}",
-                        command=lambda v=codigo: self._copy_to_clipboard(
-                            v, "✔ Código copiado"
-                        ),
-                    )
                 com_orig = getattr(row_obj, "comentario_original", "")
                 if com_orig:
-                    com_prev = com_orig if len(com_orig) <= 36 else com_orig[:33] + "..."
+                    com_prev = com_orig if len(com_orig) <= 32 else com_orig[:29] + "..."
                     menu.add_command(
                         label=f"Copiar comentario original: {com_prev}",
                         command=lambda v=com_orig: self._copy_to_clipboard(
                             v, "✔ Comentario copiado"
                         ),
                     )
-
             values = [str(v) for v in tree.item(item_id, "values")]
             if menu.index("end") is not None:
                 menu.add_separator()
@@ -1032,34 +1031,35 @@ class MainWindow:
                     "\t".join(vals), "✔ Fila copiada"
                 ),
             )
-            if len(filas) > 1:
-                encabezados = [col_titles.get(c, c) for c in tree["columns"]]
-                lineas = ["\t".join(encabezados)]
-                for it in filas:
-                    lineas.append("\t".join(str(v) for v in tree.item(it, "values")))
-                texto_multi = "\n".join(lineas)
-                menu.add_command(
-                    label=f"Copiar {len(filas)} filas seleccionadas",
-                    command=lambda txt=texto_multi, n=len(filas): self._copy_to_clipboard(
-                        txt, f"✔ {n} filas copiadas"
-                    ),
-                )
-
             try:
                 menu.tk_popup(event.x_root, event.y_root)
             finally:
                 menu.grab_release()
-            return "break"
-
-        def _seleccionar_todo(_event: tk.Event | None = None) -> str:
-            tree.selection_set(tree.get_children())
-            return "break"
 
         tree.bind("<Button-1>", _on_left_click)
         tree.bind("<Double-1>", _on_double_click)
         tree.bind("<Button-3>", _on_right_click)
-        tree.bind("<Control-c>", _copy_selected)
-        tree.bind("<Control-C>", _copy_selected)
+        tree.bind("<Control-c>", _copy_selected_cell_or_row)
+        tree.bind("<Control-C>", _copy_selected_cell_or_row)
+
+        # --- Copiar varias filas ---
+        def _copiar_filas(_event=None):
+            filas = tree.selection()
+            if len(filas) <= 1:
+                return _copy_selected_cell_or_row()  # igual que antes
+            encabezados = [col_titles.get(c, c) for c in tree["columns"]]
+            lineas = ["\t".join(encabezados)]
+            for item in filas:
+                lineas.append("\t".join(str(v) for v in tree.item(item, "values")))
+            self._copy_to_clipboard("\n".join(lineas), f"✔ {len(filas)} filas copiadas")
+            return "break"
+
+        def _seleccionar_todo(_event=None):
+            tree.selection_set(tree.get_children())
+            return "break"
+
+        tree.bind("<Control-c>", _copiar_filas)
+        tree.bind("<Control-C>", _copiar_filas)
         tree.bind("<Control-a>", _seleccionar_todo)
         tree.bind("<Control-A>", _seleccionar_todo)
 
@@ -1277,6 +1277,121 @@ class MainWindow:
             f"Motivo: {row.motivo}"
         )
 
+    def _crear_pestana_bodega(self, clave: str, titulo: str) -> None:
+        tab = tk.Frame(self._notebook, bg="#F4F6F9", padx=4, pady=6)
+        self._notebook.add(tab, text=titulo)
+
+        barra = tk.Frame(tab, bg="#FFFFFF", bd=1, relief="solid", padx=12, pady=8)
+        barra.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            barra,
+            text=f"{titulo}: pendientes por trasladar según la Bodega de destino del Excel de flores",
+            bg="#FFFFFF",
+            fg="#334E68",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        cuenta_var = tk.StringVar(value="Sin datos procesados")
+        tk.Label(
+            barra, textvariable=cuenta_var, bg="#FFFFFF", fg="#52606D", font=("Segoe UI", 9)
+        ).pack(side="right")
+
+        marco = tk.Frame(tab, bg="#FFFFFF", bd=1, relief="solid")
+        marco.pack(fill="both", expand=True)
+
+        columnas = [
+            ("codigo", "Código", 110),
+            ("fecha_creacion", "Fecha Creación", 135),
+            ("rif", "RIF / ID", 105),
+            ("cliente", "Cliente", 200),
+            ("canal", "Canal", 75),
+            ("estatus", "Estatus", 85),
+            ("total", "Total", 95),
+            ("comentario_limpio", "Comentario @ / Ref", 240),
+            ("bodega_destino", "Bodega de destino", 170),
+            ("bodega_nombre", "Bodega de destino (Nombre)", 230),
+        ]
+        tree = ttk.Treeview(
+            marco, columns=[c[0] for c in columnas], show="headings", selectmode="extended"
+        )
+        for col_id, texto, ancho in columnas:
+            tree.heading(col_id, text=texto)
+            tree.column(col_id, width=ancho, minwidth=70, anchor="e" if col_id == "total" else "w")
+        tree.tag_configure("PEND", background="#FFF3CD", foreground="#664D03")
+
+        y_scroll = ttk.Scrollbar(marco, orient="vertical", command=tree.yview)
+        x_scroll = ttk.Scrollbar(marco, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        marco.rowconfigure(0, weight=1)
+        marco.columnconfigure(0, weight=1)
+
+        lookup: Dict[str, UnmatchedOriginRow] = {}
+
+        def al_seleccionar(_event) -> None:
+            seleccion = tree.selection()
+            if not seleccion:
+                return
+            row = lookup.get(seleccion[0])
+            if not row:
+                return
+            self._set_detail_text(
+                f"[{row.estado}] {row.contexto_origen}  |  Código: {row.codigo}  |  "
+                f"Fecha: {row.fecha_creacion}  |  Total: {row.total:,.2f}\n"
+                f"RIF: {row.rif_original}  |  Cliente: {row.cliente_nombre}  |  "
+                f"Bodega de destino: {row.datos_excel.get('Bodega de destino', '')}  |  "
+                f"Bodega (Nombre): {row.datos_excel.get('Bodega de destino (Nombre)', '')}\n"
+                f"Comentario @/Ref: {row.comentario_limpio or 'N/D'}  |  "
+                f"Comentario original: {row.comentario_original or 'N/D'}"
+            )
+
+        tree.bind("<<TreeviewSelect>>", al_seleccionar)
+        self._bind_tree_copy_support(tree, lookup, {c[0]: c[1] for c in columnas})
+
+        self._bodega_tabs[clave] = {
+            "tab": tab,
+            "titulo": titulo,
+            "tree": tree,
+            "lookup": lookup,
+            "cuenta": cuenta_var,
+        }
+
+    def _llenar_pestanas_bodega(self, registros: List[UnmatchedOriginRow]) -> None:
+        # Solo las pendientes por trasladar (las anuladas ya vienen descartadas)
+        pendientes = [r for r in registros if r.estado == ESTADO_PENDIENTE]
+
+        for clave, bodegas in (("agrofer", BODEGAS_AGROFER), ("roco", BODEGAS_ROCO)):
+            info = self._bodega_tabs[clave]
+            tree = info["tree"]
+            tree.delete(*tree.get_children())
+            info["lookup"].clear()
+
+            # Las que no dicen la bodega buscada se ignoran
+            filas = [r for r in pendientes if bodega_coincide(r.datos_excel, bodegas)]
+            for row in filas:
+                item_id = tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        row.codigo,
+                        row.fecha_creacion,
+                        row.rif_original,
+                        row.cliente_nombre,
+                        row.canal_venta,
+                        row.estatus,
+                        f"{row.total:,.2f}",
+                        row.comentario_limpio,
+                        row.datos_excel.get("Bodega de destino", ""),
+                        row.datos_excel.get("Bodega de destino (Nombre)", ""),
+                    ),
+                    tags=("PEND",),
+                )
+                info["lookup"][item_id] = row
+
+            info["cuenta"].set(f"{len(filas)} pendiente(s)")
+            self._notebook.tab(info["tab"], text=f"{info['titulo']} ({len(filas)})")
+
     def _export_excel(self) -> None:
         if self.last_result is None:
             return
@@ -1337,6 +1452,3 @@ class MainWindow:
             f"Archivo Excel generado correctamente:\n{saved_path}",
             parent=self.root,
         )
-```[cite: 2]
-
-*Verificación:* Guarda con `Ctrl + S`, ejecuta el programa, haz doble clic o clic derecho en cualquier celda de la tabla y pega con `Ctrl + V` para confirmar que copia el valor y muestra el aviso en la esquina inferior derecha[cite: 2].
